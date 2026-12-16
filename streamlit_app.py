@@ -26,21 +26,43 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-@st.cache_resource(show_spinner="Carregando cérebro de contratos...")
+@st.cache_resource(ttl=600, show_spinner="Sincronizando cérebro com o Google Sheets...")
+def load_brain_from_gsheets(spreadsheet_id: str, sa_info: dict) -> ContractBrain:
+    return ContractBrain.from_gsheet_api(
+        spreadsheet_id=spreadsheet_id,
+        service_account_info=sa_info,
+        label="Google Sheets (BaseContrato)",
+    )
+
+
+@st.cache_resource(show_spinner="Carregando arquivo local...")
 def load_brain_from_bytes(file_bytes: bytes, label: str) -> ContractBrain:
     return ContractBrain.from_xlsx_bytes(file_bytes, label=label)
 
 
-def get_active_brain() -> ContractBrain | None:
+def get_active_brain() -> tuple[ContractBrain | None, str | None]:
+    # 1. Prioridade total: Google Sheets configurado em st.secrets
+    if "gsheets" in st.secrets and "gcp_service_account" in st.secrets:
+        try:
+            sheet_id = st.secrets["gsheets"]["spreadsheet_id"]
+            sa_info = dict(st.secrets["gcp_service_account"])
+            brain = load_brain_from_gsheets(sheet_id, sa_info)
+            return brain, None
+        except Exception as exc:
+            return None, f"Erro ao conectar no Google Sheets: {exc}"
+
+    # 2. Fallback opcional (upload manual ou arquivo no repositório)
     if "brain_bytes" in st.session_state and st.session_state["brain_bytes"]:
         return load_brain_from_bytes(
             st.session_state["brain_bytes"],
             st.session_state.get("brain_label", "BaseContrato.xlsx (upload)"),
-        )
+        ), None
+
     local_xlsx = Path("BaseContrato.xlsx")
     if local_xlsx.exists():
-        return load_brain_from_bytes(local_xlsx.read_bytes(), "BaseContrato.xlsx (repositório)")
-    return None
+        return load_brain_from_bytes(local_xlsx.read_bytes(), "BaseContrato.xlsx (repositório)"), None
+
+    return None, None
 
 
 with st.sidebar:
@@ -59,19 +81,29 @@ with st.sidebar:
         ],
     )
     st.divider()
-    st.markdown("**Cérebro Contratual (.xlsx)**")
-    base_upload = st.file_uploader("Anexar BaseContrato.xlsx", type=["xlsx"], key="sidebar_base_xlsx")
-    if base_upload is not None:
-        st.session_state["brain_bytes"] = base_upload.getvalue()
-        st.session_state["brain_label"] = base_upload.name
 
-    brain = get_active_brain()
+    brain, conn_error = get_active_brain()
+
     if brain:
         counts = brain.get_summary_counts()
-        st.success(f"Ativo: {counts['convenios']} convênios • {counts['regras_indexadas']} regras")
+        st.success(f"Conectado • {counts['convenios']} convênios")
         st.caption(f"Fonte: {brain.source_label}")
+        if st.button("🔄 Sincronizar Google Sheets", use_container_width=True):
+            st.cache_resource.clear()
+            st.rerun()
     else:
-        st.warning("BaseContrato não carregada")
+        if conn_error:
+            st.error("Falha na conexão com o Google Sheets")
+            st.caption(conn_error)
+        else:
+            st.warning("Aguardando configuração do Google Sheets nos Secrets")
+
+    with st.expander("Fallback local (.xlsx opcional)"):
+        base_upload = st.file_uploader("Upload manual (opcional)", type=["xlsx"], key="sidebar_base_xlsx")
+        if base_upload is not None:
+            st.session_state["brain_bytes"] = base_upload.getvalue()
+            st.session_state["brain_label"] = base_upload.name
+            st.rerun()
 
     st.divider()
     st.caption("MEGABRAIN V1 • Auditoria Preventiva")
@@ -81,7 +113,7 @@ if page == "Dashboard":
     st.markdown("""
     <div class="hero">
       <h1>Central de Auditoria Preventiva</h1>
-      <p>Conhecimento contratual, análise item por item de contas médicas e prevenção de glosas.</p>
+      <p>Conhecimento contratual sincronizado com o Google Sheets e auditoria item por item.</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -98,21 +130,21 @@ if page == "Dashboard":
         c2.metric("Abas da base ativas", f"0/{len(EXPECTED_SHEETS)}")
         c3.metric("Regras/itens indexados", "—")
         c4.metric("Apontamentos em aberto", "—")
-        st.info("Anexe o arquivo **BaseContrato.xlsx** na barra lateral ou na aba *Base de conhecimento* para ativar o cérebro.")
+        st.info("Configure `gsheets` e `gcp_service_account` nos **Secrets** do Streamlit Cloud para puxar direto do Google Sheets.")
 
     st.subheader("Fluxo de trabalho")
     a, b, c = st.columns(3)
-    a.markdown("### 1. Alimentar a base\nContratos, tabelas, pacotes e regras da BaseContrato.")
+    a.markdown("### 1. Base sincronizada\nLeitura direta da planilha BaseContrato no Google Sheets.")
     b.markdown("### 2. Enviar a conta\nXML TISS ou itens da conta para conferência item por item.")
     c.markdown("### 3. Revisar resultados\nApontamentos de risco fundamentados para decisão da equipe.")
 
 
 elif page == "Convênios":
     st.title("Convênios")
-    st.write("Operadoras, registros ANS, vigências, status e objetos contratuais carregados na base.")
+    st.write("Operadoras, registros ANS, vigências, status e objetos contratuais carregados do Google Sheets.")
 
     if not brain:
-        st.warning("Carregue a **BaseContrato.xlsx** para visualizar os convênios.")
+        st.warning("Conecte o Google Sheets nos Secrets para visualizar os convênios.")
     else:
         df_c = pd.DataFrame(brain.contracts)
         if not df_c.empty:
@@ -138,10 +170,10 @@ elif page == "Convênios":
 
 elif page == "Base de conhecimento":
     st.title("Base de conhecimento")
-    st.write("Consulta das regras, valores, pacotes e tabelas por convênio e por aba da **BaseContrato**.")
+    st.write("Consulta das regras, valores, pacotes e tabelas puxados diretamente do Google Sheets.")
 
     if not brain:
-        st.warning("Anexe a **BaseContrato.xlsx** na barra lateral para consultar a base.")
+        st.warning("Conecte o Google Sheets nos Secrets para consultar a base.")
     else:
         col_f1, col_f2, col_f3 = st.columns(3)
         conv_sel = col_f1.selectbox("Convênio", ["Todos"] + brain.convenios)
@@ -180,7 +212,7 @@ elif page == "Nova auditoria":
     st.write("Envie a conta e cruze **item por item** contra a base contratual do convênio selecionado.")
 
     if not brain:
-        st.warning("Carregue a **BaseContrato.xlsx** primeiro para o motor cruzar os itens.")
+        st.warning("Conecte o Google Sheets nos Secrets primeiro para o motor cruzar os itens.")
     else:
         c_top1, c_top2 = st.columns([2, 1])
         convenio = c_top1.selectbox("Convênio da conta", brain.convenios if brain.convenios else ["Outro"])
